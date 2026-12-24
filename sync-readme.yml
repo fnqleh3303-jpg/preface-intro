@@ -1,0 +1,181 @@
+name: Sync public README
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/sync-readme.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: public-readme-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'fnqleh3303-jpg/preface-intro'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Copy only README and its referenced presentation images
+        env:
+          SOURCE_TOKEN: ${{ secrets.PREFACE_READ_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import html
+          import json
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path, PurePosixPath
+          from urllib.error import HTTPError
+          from urllib.parse import quote, unquote, urlsplit
+          from urllib.request import Request, urlopen
+
+          SOURCE = 'fnqleh3303-jpg/preface'
+          PREFIX = 'docs/assets/readme/'
+          EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif'}
+          MANIFEST = Path('.github/readme-sync-manifest.json')
+          TOKEN = os.environ.get('SOURCE_TOKEN', '')
+          if not TOKEN:
+              sys.exit('Add the PREFACE_READ_TOKEN Actions secret (preface only, Contents: read).')
+
+          def api(path):
+              request = Request('https://api.github.com/repos/' + SOURCE + '/' + path,
+                  headers={'Authorization': 'Bearer ' + TOKEN,
+                           'Accept': 'application/vnd.github+json',
+                           'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with urlopen(request, timeout=45) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  raise RuntimeError('Source API failed (HTTP %s); check token permissions/expiry.' % error.code) from None
+
+          # Pin every read to one commit; never check out or execute private source.
+          repository = api('')
+          if not repository.get('private'):
+              sys.exit('Expected preface to remain private; synchronization stopped.')
+          revision = api('commits/main')['sha']
+          if not re.fullmatch(r'[0-9a-f]{40,64}', revision):
+              sys.exit('Invalid source revision.')
+
+          def read_file(path):
+              item = api('contents/' + quote(path, safe='/') + '?ref=' + revision)
+              if item.get('type') != 'file':
+                  raise ValueError('Expected a regular file; nothing published.')
+              if item.get('size', 0) > 25 * 1024 * 1024:
+                  raise ValueError('Image exceeds the 25 MiB limit; nothing published.')
+              if item.get('encoding') != 'base64':
+                  blob_sha = item.get('sha', '')
+                  if not re.fullmatch(r'[0-9a-f]{40,64}', blob_sha):
+                      raise ValueError('Invalid source blob.')
+                  item = api('git/blobs/' + blob_sha)
+              if item.get('encoding') != 'base64':
+                  raise ValueError('Expected base64 file data; nothing published.')
+              return base64.b64decode(item['content'])
+
+          def local_image_path(value):
+              value = html.unescape(value.strip())
+              parsed = urlsplit(value)
+              if parsed.scheme or parsed.netloc:
+                  if parsed.scheme == 'https' and parsed.netloc not in {'github.com', 'raw.githubusercontent.com'}:
+                      return None  # Existing external badges stay external.
+                  raise ValueError('Use a relative image path under docs/assets/readme/.')
+              path = unquote(parsed.path)
+              if not path or path.startswith('/') or '\\' in path or '..' in PurePosixPath(path).parts:
+                  raise ValueError('Unsafe image path; nothing published.')
+              path = posixpath.normpath(path)
+              if not path.startswith(PREFIX) or PurePosixPath(path).suffix.lower() not in EXTENSIONS:
+                  raise ValueError('Only referenced raster images under docs/assets/readme/ may be published.')
+              return path
+
+          def is_image(data):
+              return (data.startswith(b'\x89PNG\r\n\x1a\n') or data.startswith(b'\xff\xd8\xff')
+                  or data.startswith((b'GIF87a', b'GIF89a'))
+                  or (data[:4] == b'RIFF' and data[8:12] == b'WEBP')
+                  or (data[4:8] == b'ftyp' and data[8:12] in {b'avif', b'avis'}))
+
+          text = read_file('README.md').decode('utf-8')
+          # Only image syntax is used to select files. Ordinary document/code links never select files.
+          visible = re.sub(r'<!--.*?-->', '', text, flags=re.S)
+          visible = re.sub(r'(?ms)^\s*(```|~~~).*?^\s*\1\s*$', '', visible)
+          references = dict((m.group(1).casefold(), m.group(2)) for m in
+              re.finditer(r'(?m)^\s*\[([^\]]+)\]:\s*<?([^\s>]+)>?', visible))
+          values = re.findall(r'<img\b[^>]*\bsrc\s*=\s*[\"\']([^\"\']+)[\"\']', visible, flags=re.I)
+          values += re.findall(r'!\[[^\]]*\]\(\s*<?([^\s)>]+)>?(?:\s+[^)]*)?\)', visible)
+          for match in re.finditer(r'!\[([^\]]*)\]\[([^\]]*)\]', visible):
+              key = (match.group(2) or match.group(1)).casefold()
+              if key not in references:
+                  raise ValueError('Undefined image reference; nothing published.')
+              values.append(references[key])
+          paths = sorted({path for value in values if (path := local_image_path(value))})
+          if not paths or len(paths) > 64:
+              sys.exit('Expected 1–64 referenced images; nothing published.')
+          payload = {'README.md': text.encode('utf-8')}
+          for path in paths:
+              data = read_file(path)
+              if not is_image(data):
+                  raise ValueError('An image is not a supported raster image; nothing published.')
+              payload[path] = data
+          if sum(map(len, payload.values())) > 100 * 1024 * 1024:
+              sys.exit('Publication exceeds 100 MiB; nothing published.')
+
+          # Remove private document links from the public presentation, without copying their targets.
+          text = re.sub(r'(?<!!)\[([^\]]+)\]\((?!https?://|#)[^)]+\)', r'\1', text)
+          text = re.sub(r'버전은 저장소의 빌드·의존성 설정과[^\n]+',
+              '버전은 원본 저장소의 빌드·의존성 설정을 기준으로 정리했습니다. 소스 코드와 내부 개발 문서는 비공개로 관리합니다.', text)
+          text = re.sub(r'작업 규칙은[^\n]+',
+              '이 저장소는 프로젝트 소개용입니다. 소스 코드와 개발 이력은 별도 비공개 저장소에서 관리합니다.', text)
+          payload['README.md'] = text.encode('utf-8')
+
+          previous = json.loads(MANIFEST.read_text()) if MANIFEST.exists() else []
+          if not isinstance(previous, list):
+              raise ValueError('Invalid publication manifest.')
+          for path in previous:
+              if not isinstance(path, str) or local_image_path(path) != path:
+                  raise ValueError('Invalid managed path.')
+          # All downloads and validation finish before any public file is changed.
+          for path in set(previous) - set(paths):
+              target = Path(path)
+              if target.is_symlink():
+                  raise ValueError('Symlinks are not supported.')
+              target.unlink(missing_ok=True)
+          for path, data in payload.items():
+              target = Path(path)
+              if any(parent.is_symlink() for parent in [target, *target.parents]):
+                  raise ValueError('Symlinks are not supported.')
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(data)
+          MANIFEST.parent.mkdir(exist_ok=True)
+          MANIFEST.write_text(json.dumps(paths, ensure_ascii=False, indent=2) + '\n')
+          # These eight files were the initial manual copy; the original paths now replace them.
+          legacy = ['logo.webp', 'intro.png', 'feature-capture.gif', 'feature-simulation.gif',
+                    'feature-ai-consult.gif', 'feature-expression.gif', 'architecture-ko.png', 'architecture.png']
+          subprocess.run(['git', 'rm', '--ignore-unmatch', '--', *legacy], check=True, stdout=subprocess.DEVNULL)
+          subprocess.run(['git', 'add', '--', 'README.md', str(MANIFEST), *paths], check=True)
+          for path in set(previous) - set(paths):
+              subprocess.run(['git', 'add', '-u', '--', path], check=True)
+          print('Validated README and %d referenced images. Application source and source history were not copied.' % len(paths))
+          PY
+      - name: Commit changed presentation files
+        shell: bash
+        run: |
+          if git diff --cached --quiet; then
+            echo 'Public README and images are already current.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'docs: sync public README and referenced images'
+          git push origin HEAD:main
